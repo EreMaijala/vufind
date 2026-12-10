@@ -77,6 +77,7 @@ class CiceroFactory extends \VuFind\ILS\Driver\DriverWithDateConverterFactory
             $requestedName,
             [fn ($namespace) => $sessionFactory($namespace), $currencyFormatter]
         );
+        $driver->setSorter($container->get(\VuFind\I18n\Sorter::class));
         return $driver;
     }
 }
