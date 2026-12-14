@@ -30,6 +30,9 @@
 namespace VuFind\ILS\Driver;
 
 use Closure;
+use DateInterval;
+use DateTime;
+use DateTimeZone;
 use Exception;
 use Psr\Log\LoggerAwareInterface;
 use VuFind\Cache\CacheTrait;
@@ -159,6 +162,32 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
     ];
 
     /**
+     * Mappings from hold errors.
+     *
+     * Default is 'hold_error_fail'.
+     *
+     * @var array
+     */
+    protected array $holdErrorMappings = [
+        'patron_is_blocked' => 'ILSMessages::requests_blocked',
+        'patron_not_found' => 'hold_error_fail',
+        'already_reserved' => 'hold_error_too_many_holds',
+        'already_loaned' => 'hold_record_already_on_loan',
+        'material_not_loanable' => 'hold_error_not_holdable',
+        'material_not_reservable' => 'hold_error_not_holdable',
+        'material_lost' => 'hold_error_not_holdable',
+        'material_Discarded' => 'hold_error_not_holdable',
+        'loaning_profile_not_found' => 'hold_error_fail',
+        'material_not_found' => 'hold_error_fail',
+        'material_part_of_collection' => 'hold_error_fail',
+        'not_reservable' => 'hold_error_not_holdable',
+        'no_reservable_materials' => 'hold_error_not_holdable',
+        'interlibrary_material_not_reservable' => 'hold_error_not_holdable',
+        'previously_loaned_by_homebound_patron' => 'hold_error_fail',
+        'exceeds_max_reservations' => 'hold_error_too_many_holds',
+    ];
+
+    /**
      * Default pick up location.
      *
      * @var string
@@ -171,6 +200,13 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
      * @var int
      */
     protected int $requestCacheTTL = 300;
+
+    /**
+     * Whether to allow canceling of available holds.
+     *
+     * @var bool
+     */
+    protected $allowCancelingAvailableRequests = false;
 
     /**
      * Constructor.
@@ -223,10 +259,20 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
             $this->patronBlockMappings = array_merge($this->patronBlockMappings, $mappings);
         }
 
-        $this->defaultPickUpLocation = $this->config['Holds']['defaultPickUpLocation'] ?? '';
+        if ($mappings = $this->config['RenewalBlockMappings'] ?? []) {
+            $this->renewalBlockMappings = array_merge($this->renewalBlockMappings, $mappings);
+        }
+
+        if ($mappings = $this->config['HoldErrorMappings'] ?? []) {
+            $this->holdErrorMappings = array_merge($this->holdErrorMappings, $mappings);
+        }
+
+        $holdsConfig = $this->config['Holds'] ?? [];
+        $this->defaultPickUpLocation = $holdsConfig['defaultPickUpLocation'] ?? '';
         if ($this->defaultPickUpLocation === 'user-selected') {
             $this->defaultPickUpLocation = false;
         }
+        $this->allowCancelingAvailableRequests = $holdsConfig['allowCancelingAvailableRequests'] ?? false;
 
         // Init session cache for session-specific data
         $namespace = md5($this->config['Catalog']['host']);
@@ -697,7 +743,234 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
      */
     public function getMyHolds($patron)
     {
-        return [];
+        $requestParams = [
+            'path' => [
+                'external', $this->agencyId, 'patrons', $patron['id'], 'reservations', 'v4',
+            ],
+        ];
+        $response = $this->makeRequest($requestParams);
+
+        $holds = [];
+        foreach ($response['data'] ?? [] as $entry) {
+            $status = $entry['state'];
+            $available = 'readyForPickup' === $status;
+            $inTransit = 'inTransit' === $status;
+            if ($activationDate = $entry['activationDate']) {
+                $frozen = true;
+                if ('3000-01-01' !== $activationDate) {
+                    $date = $this->apiDateToDateTime($activationDate);
+                    $date->sub(new DateInterval('P1D'));
+                    $frozenThrough = $this->dateConverter->convertToDisplayDate('U', $date->getTimestamp());
+                } else {
+                    $frozenThrough = null;
+                }
+            } else {
+                $frozen = false;
+                $frozenThrough = null;
+            }
+            $requestId = $entry['reservationId'];
+            $cancelDetails = (($available && !$this->allowCancelingAvailableRequests) || $inTransit) ? '' : $requestId;
+            $updateDetails = ($available || $inTransit) ? '' : $requestId;
+
+            $holds[] = [
+                'id' => $entry['recordId'],
+                'reqnum' => $requestId,
+                'location' => $entry['pickupBranch'],
+                'create' => $this->convertDate($entry['dateOfReservation']),
+                'expire' => $this->convertDate($entry['expiryDate'])
+                    ? $this->dateConverter->convertToDisplayDate(
+                        'Y-m-d',
+                        $entry['expiryDate']
+                    ) : null,
+                'last_pickup_date' => $this->convertDate($entry['pickupDeadline']),
+                'position' => $entry['numberInQueue'],
+                'available' => $available,
+                'in_transit' => $inTransit,
+                'volume' => $entry['periodical']['displayText'] ?? null,
+                'frozen' => $frozen,
+                'frozenThrough' => $frozenThrough,
+                'cancel_details' => $cancelDetails,
+                'updateDetails' => $updateDetails,
+            ];
+        }
+
+        return $holds;
+    }
+
+    /**
+     * Cancel Holds.
+     *
+     * Attempts to Cancel a hold. The data in $cancelDetails['details'] is taken from
+     * holds' cancel_details field.
+     *
+     * @param array $cancelDetails An array of item and patron data
+     *
+     * @return array               An array of data on each request including
+     * whether or not it was successful and a system message (if available)
+     */
+    public function cancelHolds($cancelDetails)
+    {
+        $details = $cancelDetails['details'];
+        $patron = $cancelDetails['patron'];
+
+        $requestParams = [
+            'path' => [
+                'external', 'v1', $this->agencyId, 'patrons', $patron['id'], 'reservations',
+            ],
+            'query' => [
+                'reservationid' => $details,
+            ],
+            'method' => 'DELETE',
+        ];
+        $response = $this->makeRequest($requestParams);
+
+        $count = 0;
+        $response = [];
+        foreach ($details as $holdId) {
+            $response[$holdId] = [
+                'item_id' => $holdId,
+                'success' => true,
+                'status' => 'hold_cancel_success',
+            ];
+            ++$count;
+        }
+        return ['count' => $count, 'items' => $response];
+    }
+
+    /**
+     * Update holds.
+     *
+     * This is responsible for changing the status of hold requests
+     *
+     * @param array $holdsDetails The details identifying the holds
+     * @param array $fields       An associative array of fields to be updated
+     * @param array $patron       Patron array
+     *
+     * @return array Associative array of the results
+     */
+    public function updateHolds(
+        array $holdsDetails,
+        array $fields,
+        array $patron
+    ): array {
+        $results = [];
+        $changeRequests = [];
+        foreach ($holdsDetails as $requestId) {
+            $request = [
+                'reservationId' => $requestId,
+            ];
+
+            if (isset($fields['frozen'])) {
+                if ($fields['frozen']) {
+                    if (isset($fields['frozenThrough'])) {
+                        $date = $this->dateConverter->convertToDateTime('U', $fields['frozenThroughTS']);
+                        $date->add(new DateInterval('P1D'));
+                        $request['activationDate'] = $this->dateTimeToApiDate($date);
+                    } else {
+                        $request['activationDate'] = '3000-01-01';
+                    }
+                } else {
+                    $request['activationDate'] = null; //$this->timestampToApiDate(time());
+                }
+            }
+
+            if (isset($fields['pickUpLocation'])) {
+                $request['pickupBranch'] = $fields['pickUpLocation'];
+            }
+
+            $changeRequests[] = $request;
+        }
+
+        $requestParams = [
+            'path' => [
+                'external', $this->agencyId, 'patrons', $patron['id'], 'reservations', 'v3',
+            ],
+            'method' => 'PUT',
+            'json' => [
+                'reservations' => $changeRequests,
+            ],
+        ];
+        $response = $this->makeRequest($requestParams);
+
+        foreach ($response['data'] as $request) {
+            $results[$request['reservationId']] = [
+                'success' => true,
+            ];
+        }
+
+        return $results;
+    }
+
+    /**
+     * Check if request is valid.
+     *
+     * This is responsible for determining if an item is requestable
+     *
+     * @param string $id     The Bib ID
+     * @param array  $data   An Array of item data
+     * @param array  $patron An array of patron data
+     *
+     * @return mixed An array of data on the request including
+     * whether or not it is valid and a status message. Alternatively a boolean
+     * true if request is valid, false if not.
+     */
+    public function checkRequestIsValid($id, $data, $patron)
+    {
+        if ($this->getPatronBlocks($patron)) {
+            return false;
+        }
+        return [
+            'valid' => true,
+            'status' => 'hold_place',
+        ];
+    }
+
+    /**
+     * Place Hold.
+     *
+     * Attempts to place a hold or recall on a particular item and returns
+     * an array with result details or throws an exception on failure of support
+     * classes
+     *
+     * @param array $holdDetails An array of item and patron data
+     *
+     * @throws ILSException
+     * @return mixed An array of data on the request including
+     * whether or not it was successful and a system message (if available)
+     */
+    public function placeHold($holdDetails)
+    {
+        $patron = $holdDetails['patron'];
+        $pickUpLocation = !empty($holdDetails['pickUpLocation'])
+            ? $holdDetails['pickUpLocation'] : $this->defaultPickUpLocation;
+
+        // Make sure pickup location is valid
+        if (!$this->pickUpLocationIsValid($pickUpLocation, $patron, $holdDetails)) {
+            return $this->holdError('hold_invalid_pickup');
+        }
+
+        $reservation = [
+            'recordId' => $holdDetails['id'],
+            'pickupBranch' => $pickUpLocation,
+        ];
+        if (!empty($holdDetails['requiredByTS'])) {
+            $reservation['expiryDate'] = gmdate('Y-m-d', $holdDetails['requiredByTS']);
+        }
+
+        $requestParams = [
+            'path' => [
+                'external', $this->agencyId, 'patrons', $patron['id'], 'reservations', 'v4',
+            ],
+            'json' => [
+                'reservations' => [$reservation],
+            ],
+        ];
+        $response = $this->makeRequest($requestParams);
+
+        if (!$response['data']['success']) {
+            return $this->holdError($response['data']['reservationResults'][0]['result'] ?? 'hold_error_fail');
+        }
+        return ['success' => true];
     }
 
     /**
@@ -734,6 +1007,42 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
             $result = $a['locationID'] - $b['locationID'];
         }
         return $result;
+    }
+
+    /**
+     * Is the selected pickup location valid for the hold?
+     *
+     * @param string $pickUpLocation Selected pickup location
+     * @param array  $patron         Patron information returned by the patronLogin
+     * method.
+     * @param array  $holdDetails    Details of hold being placed
+     *
+     * @return bool
+     */
+    protected function pickUpLocationIsValid(string $pickUpLocation, array $patron, array $holdDetails): bool
+    {
+        $pickUpLibs = $this->getPickUpLocations($patron, $holdDetails);
+        foreach ($pickUpLibs as $location) {
+            if ($location['locationID'] === $pickUpLocation) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Return a hold error message.
+     *
+     * @param string $error Error message
+     *
+     * @return array
+     */
+    protected function holdError(string $error): array
+    {
+        return [
+            'success' => false,
+            'sysMessage' => $this->holdErrorMappings[$error] ?? 'hold_error_fail',
+        ];
     }
 
     /**
@@ -1195,5 +1504,29 @@ class Cicero extends \VuFind\ILS\Driver\AbstractBase implements
             $date = preg_replace('/\.\d+$/', '', $date);
         }
         return $this->dateConverter->convertToDisplayDate($createFormat, $date);
+    }
+
+    /**
+     * Convert a DateTime to a date in an API request.
+     *
+     * @param DateTime $date Date
+     *
+     * @return string
+     */
+    protected function dateTimeToApiDate(DateTime $date): string
+    {
+        return gmdate('Y-m-d', $date->getTimestamp());
+    }
+
+    /**
+     * Convert an API date to DateTime.
+     *
+     * @param string $date Date
+     *
+     * @return DateTime
+     */
+    protected function apiDateToDateTime(string $date): DateTime
+    {
+        return DateTime::createFromFormat('Y-m-d', $date, new DateTimeZone('UTC'));
     }
 }
